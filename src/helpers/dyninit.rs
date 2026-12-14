@@ -21,7 +21,8 @@
 
 /// If `sym` is a `??__E` / `??__F` static-init thunk, return its demangled name
 /// in the exact form the target PDB stores
-/// (`` `dynamic initializer for 'X'' `` / `` `dynamic atexit destructor for 'X'' ``).
+/// (`` `dynamic initializer for 'X'' `` / `` `dynamic atexit destructor for 'X'' ``; a
+/// namespace-scope variable keeps its namespace in front: `` ns::`dynamic initializer for 'leaf'' ``).
 /// Returns `None` for any non-thunk symbol (leave it untouched).
 pub fn canonicalize_static_init_thunk(sym: &str) -> Option<String> {
     let (kind, rest) = if let Some(r) = sym.strip_prefix("??__E") {
@@ -32,7 +33,7 @@ pub fn canonicalize_static_init_thunk(sym: &str) -> Option<String> {
         return None;
     };
 
-    let inner = if rest.starts_with('?') {
+    if rest.starts_with('?') {
         // Member / templated form: `rest` is a complete mangled DATA symbol
         // (e.g. `?Format@Image9GridVertex@Render@Scaleform@@2U..@A`) followed by
         // the thunk's `@@YAXXZ` function suffix. Demangling the *whole* `??__E?…`
@@ -40,18 +41,22 @@ pub fn canonicalize_static_init_thunk(sym: &str) -> Option<String> {
         // symbol directly — its NAME_ONLY form is exactly the variable name the
         // target quotes.
         let data_sym = rest.strip_suffix("@@YAXXZ").unwrap_or(rest);
-        demangle_name_only(data_sym)?
-    } else {
-        // Simple / namespaced form (`??__E<var>@<ns>@@YAXXZ`): the whole thunk
-        // demangles to `<scope>::`dynamic initializer'`; the scope is the
-        // fully-qualified variable name.
-        let dm = demangle_name_only(sym)?;
-        dm.strip_suffix("::`dynamic initializer'")
-            .or_else(|| dm.strip_suffix("::`dynamic atexit destructor'"))?
-            .to_string()
-    };
+        let member = demangle_name_only(data_sym)?;
+        return Some(format!("`{kind} '{member}''"));
+    }
 
-    Some(format!("`{kind} '{inner}''"))
+    // Simple / namespaced form (`??__E<var>@<ns>@@YAXXZ`): the whole thunk
+    // demangles to `<scope>::`dynamic initializer'`; the scope is the
+    // fully-qualified variable name. The target puts a namespace-scope variable's
+    // namespace outside the quotes: `` ns::`dynamic initializer for 'leaf'' ``.
+    let dm = demangle_name_only(sym)?;
+    let var = dm
+        .strip_suffix("::`dynamic initializer'")
+        .or_else(|| dm.strip_suffix("::`dynamic atexit destructor'"))?;
+    Some(match var.rsplit_once("::") {
+        Some((namespace, leaf)) => format!("{namespace}::`{kind} '{leaf}''"),
+        None => format!("`{kind} '{var}''"),
+    })
 }
 
 fn demangle_name_only(sym: &str) -> Option<String> {
@@ -81,7 +86,7 @@ mod tests {
     fn namespaced() {
         assert_eq!(
             c("??__Eg_allocator@engine@vostok@@YAXXZ").unwrap(),
-            "`dynamic initializer for 'vostok::engine::g_allocator''"
+            "vostok::engine::`dynamic initializer for 'g_allocator''"
         );
     }
 

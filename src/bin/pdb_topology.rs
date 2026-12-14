@@ -5390,15 +5390,33 @@ fn comparable_type_name(fmt: &PdbParser<'_, '_>, index: pdb::TypeIndex) -> Strin
 }
 
 fn normalize_cross_pdb_type(value: String) -> String {
-    let value = clean_type_indexes(&value);
-    let value = value
-        .replace("class ", "")
-        .replace("struct ", "")
-        .replace("enum ", "");
+    let value = strip_elaborated_keywords(&clean_type_indexes(&value));
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     // The two PDB formatters sometimes disagree only on a space before a comma
     // in a nested template argument (`T const ,U` versus `T const,U`).
     value.replace(" ,", ",")
+}
+
+/// Drops the `class`/`struct`/`enum` keyword one PDB writes before a type name and
+/// the other omits, only where it starts a word: `ignorance_types_enum const` keeps
+/// its name.
+fn strip_elaborated_keywords(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        if !out.ends_with(|p: char| p.is_alphanumeric() || p == '_') {
+            if let Some(after) = ["class ", "struct ", "enum "]
+                .iter()
+                .find_map(|keyword| rest.strip_prefix(keyword))
+            {
+                rest = after;
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 fn clean_type_indexes(value: &str) -> String {
@@ -7096,6 +7114,10 @@ mod tests {
         assert_eq!(
             normalize_cross_pdb_type("bitfield TypeIndex(0x1234)".to_owned()),
             "bitfield TypeIndex(..)"
+        );
+        assert_eq!(
+            normalize_cross_pdb_type("vostok::ai::ignorance_types_enum const*".to_owned()),
+            "vostok::ai::ignorance_types_enum const*"
         );
     }
 
