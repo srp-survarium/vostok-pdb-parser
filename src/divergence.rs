@@ -26,12 +26,12 @@ use std::path::Path;
 use pdb::FallibleIterator;
 use pdb::TypeData;
 
-use crate::gen_sources;
-use crate::helpers::canonicalize_static_init_thunk;
-use crate::helpers::FunctionLocation;
-use crate::pdb_parser::PdbParser;
 use crate::GenFlags;
 use crate::Namespace;
+use crate::gen_sources;
+use crate::helpers::FunctionLocation;
+use crate::helpers::canonicalize_static_init_thunk;
+use crate::pdb_parser::PdbParser;
 
 /// Library namespace roots whose types are skipped by default (overridable with
 /// `include_external`). The engine's own source path filter already keeps the
@@ -417,17 +417,28 @@ fn insert_class(out: &mut SideModel, name: String, class: ClassModel) {
     // combined into a class that never existed.
     if let Some(existing) = out.classes.get_mut(&name) {
         if same_class_layout(existing, &class) {
+            // Each record keeps declaration order, so a method only this record has
+            // goes right after the method it follows here: the union is then the
+            // same whichever record the type stream lists first.
+            let mut previous: Option<usize> = None;
             for incoming in class.methods {
-                if let Some(current) = existing
+                match existing
                     .methods
-                    .iter_mut()
-                    .find(|method| method.sig == incoming.sig)
+                    .iter()
+                    .position(|method| method.sig == incoming.sig)
                 {
-                    if current.access == 0 {
-                        current.access = incoming.access;
+                    Some(position) => {
+                        let current = &mut existing.methods[position];
+                        if current.access == 0 {
+                            current.access = incoming.access;
+                        }
+                        previous = Some(position);
                     }
-                } else {
-                    existing.methods.push(incoming);
+                    None => {
+                        let position = previous.map_or(0, |previous| previous + 1);
+                        existing.methods.insert(position, incoming);
+                        previous = Some(position);
+                    }
                 }
             }
             for (current, incoming) in existing.fields.iter_mut().zip(class.fields) {
@@ -489,7 +500,7 @@ fn method_family(signature: &str) -> &str {
 }
 
 fn insert_enum(out: &mut SideModel, name: String, e: EnumModel) {
-    let name = if name.ends_with("::<unnamed-tag>") {
+    let name = if name == "<unnamed-tag>" || name.ends_with("::<unnamed-tag>") {
         let mut enumerators: Vec<&str> = e.values.iter().map(|(name, _)| name.as_str()).collect();
         enumerators.sort_unstable();
         format!("{name}#{}", enumerators.join("|"))
@@ -641,26 +652,18 @@ fn canonicalize_thunk_name_orig(name_orig: &str) -> Option<String> {
     // `emit_function_orig` wraps the symbol as `void <sym>()`; strip that first.
     let inner = name_orig.strip_prefix("void ")?.strip_suffix("()")?;
 
-    // Base side: reuse the shared mangled→demangled canonicalizer, then reduce its
-    // `` `dynamic initializer for 'FQ'' `` output to the `kind|FQ` key.
-    if let Some(demangled) = canonicalize_static_init_thunk(inner) {
-        return thunk_kind_var_key(&demangled);
-    }
-    // Target side: already demangled. Split off any `ns::` prefix that sits OUTSIDE
-    // the backtick form and fold it back into the fully-qualified variable.
-    let (prefix, tail) = match inner.find('`') {
+    // Base side: the shared mangled→demangled canonicalizer gives the target's
+    // rendering. Target side: already demangled. Either way, split off any `ns::`
+    // prefix that sits OUTSIDE the backtick form and fold it back into the
+    // fully-qualified variable.
+    let demangled = canonicalize_static_init_thunk(inner);
+    let inner = demangled.as_deref().unwrap_or(inner);
+    let (prefix, tail) = match inner.find("`dynamic ") {
         Some(pos) => (&inner[..pos], &inner[pos..]),
         None => ("", inner),
     };
     let (kind, var) = split_thunk_kind_var(tail)?;
     Some(format!("{kind}|{prefix}{var}"))
-}
-
-/// From the demangled `` `dynamic initializer for 'FQ'' `` (no outer prefix),
-/// derive the `kind|FQ` key.
-fn thunk_kind_var_key(demangled: &str) -> Option<String> {
-    let (kind, var) = split_thunk_kind_var(demangled)?;
-    Some(format!("{kind}|{var}"))
 }
 
 /// Parse a `` `dynamic initializer for 'VAR'' `` / `` `dynamic atexit destructor
@@ -1643,6 +1646,38 @@ mod tests {
     }
 
     #[test]
+    fn partial_class_records_merge_the_same_in_either_order() {
+        fn record(sigs: &[&str]) -> ClassModel {
+            ClassModel {
+                kind: "class",
+                size: 4,
+                fields: Vec::new(),
+                methods: sigs
+                    .iter()
+                    .map(|sig| MethodModel {
+                        sig: sig.to_string(),
+                        access: 3,
+                    })
+                    .collect(),
+            }
+        }
+        fn merged(first: &[&str], second: &[&str]) -> Vec<String> {
+            let mut side = SideModel::default();
+            insert_class(&mut side, "c".to_owned(), record(first));
+            insert_class(&mut side, "c".to_owned(), record(second));
+            side.classes["c"]
+                .methods
+                .iter()
+                .map(|m| m.sig.clone())
+                .collect()
+        }
+        let short = ["void c::f()", "void c::g()"];
+        let long = ["void c::f()", "void c::h()", "void c::g()"];
+        assert_eq!(merged(&short, &long), s(&long));
+        assert_eq!(merged(&long, &short), s(&long));
+    }
+
+    #[test]
     fn seq_diff_identical_is_clean() {
         let diff = seq_diff(&s(&["a", "b", "c"]), &s(&["a", "b", "c"]));
         assert!(!diff.diverged());
@@ -1991,8 +2026,8 @@ mod tests {
 
     #[test]
     fn presence_ignores_icf_source_attribution_drift() {
-        let base = side_with(&[("m/header.h", &["void folded_f()"]) ]);
-        let target = side_with(&[("m/owner.cpp", &["void folded_f()"]) ]);
+        let base = side_with(&[("m/header.h", &["void folded_f()"])]);
+        let target = side_with(&[("m/owner.cpp", &["void folded_f()"])]);
         let diff = presence_functions(&base, &target);
         assert!(diff.base_only.is_empty());
         assert!(diff.target_only.is_empty());
