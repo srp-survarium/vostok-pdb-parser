@@ -85,23 +85,33 @@ pub fn dump_sources(
     while let Some(module) = modules.next()? {
         module_id = module_id.wrapping_add(1);
 
-        if module.module_name().contains("\\scaleform\\") {
-            continue;
-        }
-
         // private symbols
         let Some(module_info) = pdb.module_info(&module)? else {
             continue;
         };
 
-        let module = Module::build(
+        // A module that links against a library shipped without full debug info
+        // (e.g. the vendored Scaleform GFx .lib) can have cross-module type
+        // references the PDB cannot resolve, and `Module::build` fails reading
+        // them (UnexpectedEof). One such compiland must not abort the whole
+        // dump: warn, skip it, and carry on with the rest.
+        let module = match Module::build(
             &module_info,
             module_id,
             formatter,
             &address_map,
             &string_table,
             flags,
-        )?;
+        ) {
+            Ok(module) => module,
+            Err(error) => {
+                eprintln!(
+                    "warning: skipping module {module_id} '{}': {error}",
+                    module.module_name(),
+                );
+                continue;
+            }
+        };
 
         module.update_cache(&mut cache, flags);
         module.write(&mut output_path, &mut source_path, engine_path, files)?;
@@ -110,8 +120,70 @@ pub fn dump_sources(
     Ok(cache)
 }
 
+/// Walk every compiland and hand each parsed [`Function`] to `visit`, without
+/// writing anything to disk. Functions arrive grouped by their recorded source
+/// file and, within a file, in ascending `proc_start` order (i.e. source-line
+/// definition order). Procedures sharing a start line retain their module-symbol
+/// order instead of overwriting each other.
+///
+/// This shares [`Module::build`] with [`dump_sources`] so the parsed model
+/// (statements, constants, locals, …) stays identical to what the generator
+/// emits. The borrowed `Function` only lives for the duration of each `visit`
+/// call; callers that need to keep data around should copy it out.
+pub fn for_each_function(
+    pdb: &mut pdb::PDB<std::fs::File>,
+    formatter: &PdbParser,
+    flags: GenFlags,
+    mut visit: impl FnMut(&str, &Function),
+) -> crate::Result<()> {
+    let address_map = pdb.address_map()?;
+    let string_table = pdb.string_table()?;
+
+    let dbi = pdb.debug_information()?;
+    let mut modules = dbi.modules()?;
+    let mut module_id: usize = usize::MAX;
+
+    while let Some(module) = modules.next()? {
+        module_id = module_id.wrapping_add(1);
+
+        let Some(module_info) = pdb.module_info(&module)? else {
+            continue;
+        };
+
+        // Same resilience as `dump_sources`: a compiland with unresolvable
+        // cross-module type references must not abort the whole walk.
+        let module = match Module::build(
+            &module_info,
+            module_id,
+            formatter,
+            &address_map,
+            &string_table,
+            flags,
+        ) {
+            Ok(module) => module,
+            Err(error) => {
+                eprintln!(
+                    "warning: skipping module {module_id} '{}': {error}",
+                    module.module_name(),
+                );
+                continue;
+            }
+        };
+
+        for (filename, line_groups) in &module.files {
+            for funs in line_groups.values() {
+                for fun in funs {
+                    visit(filename, fun);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 struct Module<'a> {
-    files: BTreeMap<String, BTreeMap<u32, Function<'a>>>,
+    files: BTreeMap<String, BTreeMap<u32, Vec<Function<'a>>>>,
     // typedef void* ptr;
     //         ^     ^
     //         type  name
@@ -135,7 +207,7 @@ impl<'a> Module<'a> {
 
         let mut symbols = module_info.symbols()?;
 
-        let mut files: BTreeMap<String, BTreeMap<u32, Function>> = BTreeMap::new();
+        let mut files: BTreeMap<String, BTreeMap<u32, Vec<Function>>> = BTreeMap::new();
         let mut typedefs: BTreeSet<(Type, Type)> = BTreeSet::new();
 
         let mut function: Function = Function::new(flags);
@@ -269,7 +341,9 @@ impl<'a> Module<'a> {
                     files
                         .entry(take_filename)
                         .or_default()
-                        .insert(take_function.proc_start, take_function);
+                        .entry(take_function.proc_start)
+                        .or_default()
+                        .push(take_function);
 
                     depth -= 1;
                 }
@@ -490,9 +564,11 @@ impl<'a> Module<'a> {
 
     fn update_cache(&self, cache: &mut FunctionCache, flags: GenFlags) {
         if !flags.contains(GenFlags::NO_CACHE) {
-            for funs in self.files.values() {
-                for fun in funs.values() {
-                    cache.insert_from_source(fun);
+            for line_groups in self.files.values() {
+                for funs in line_groups.values() {
+                    for fun in funs {
+                        cache.insert_from_source(fun);
+                    }
                 }
             }
         }
@@ -500,6 +576,18 @@ impl<'a> Module<'a> {
 }
 
 impl<'a> Function<'a> {
+    /// Whether `proc_start` is usable as source-definition-order evidence.
+    ///
+    /// Synthesized and ICF-aliased procedures can borrow another function's
+    /// CodeView line table. A statement attributed before this procedure's own
+    /// entry proves that happened, so its source line must not participate in
+    /// cross-PDB definition-order comparisons.
+    pub fn definition_line_is_reliable(&self) -> bool {
+        self.statements
+            .iter()
+            .all(|statement| statement.rva.0 >= self.offset.0)
+    }
+
     pub fn new(flags: GenFlags) -> Self {
         Self {
             module_id: Default::default(),
@@ -581,8 +669,10 @@ impl<'a> Module<'a> {
             write_header(&mut file, path_to_file)?;
             namespace.start_namespace(&mut file)?;
 
-            for function in funs.into_values() {
-                function.write(&namespace, &mut file)?;
+            for functions in funs.into_values() {
+                for function in functions {
+                    function.write(&namespace, &mut file)?;
+                }
             }
 
             Self::write_typedefs(&self.typedefs, &mut file)?;
@@ -943,14 +1033,50 @@ pub fn write_footer(w: &mut impl std::io::Write, path: &str) -> crate::Result<()
     Ok(())
 }
 
-fn assume_namespace(funs: &BTreeMap<u32, Function>) -> Namespace {
+fn assume_namespace(funs: &BTreeMap<u32, Vec<Function>>) -> Namespace {
     let mut namespace = Namespace::default();
 
-    for fun in funs.values() {
-        if fun.namespace != namespace && fun.namespace.depth() > namespace.depth() {
-            namespace = fun.namespace.clone();
+    for line_group in funs.values() {
+        for fun in line_group {
+            if fun.namespace != namespace && fun.namespace.depth() > namespace.depth() {
+                namespace = fun.namespace.clone();
+            }
         }
     }
 
     namespace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Function, Statement};
+    use crate::GenFlags;
+
+    #[test]
+    fn definition_line_rejects_a_borrowed_line_table() {
+        let mut function = Function::new(GenFlags::empty());
+        function.offset = pdb::Rva(100);
+        function.statements.push(Statement {
+            rva: pdb::Rva(99),
+            ..Default::default()
+        });
+
+        assert!(!function.definition_line_is_reliable());
+    }
+
+    #[test]
+    fn definition_line_accepts_statements_owned_by_the_function() {
+        let mut function = Function::new(GenFlags::empty());
+        function.offset = pdb::Rva(100);
+        function.statements.push(Statement {
+            rva: pdb::Rva(100),
+            ..Default::default()
+        });
+        function.statements.push(Statement {
+            rva: pdb::Rva(120),
+            ..Default::default()
+        });
+
+        assert!(function.definition_line_is_reliable());
+    }
 }

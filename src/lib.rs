@@ -4,6 +4,7 @@
 #![expect(clippy::len_without_is_empty)]
 
 pub mod declarations;
+pub mod divergence;
 pub mod dump_pdb;
 pub mod gen_headers;
 pub mod gen_sources;
