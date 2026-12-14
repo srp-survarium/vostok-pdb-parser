@@ -114,6 +114,15 @@ pub struct FuncEntry {
     pub classification: Option<ClassMark>,
 }
 
+impl FuncEntry {
+    /// Classification status; an unclassified function is `pending`.
+    pub fn status(&self) -> &str {
+        self.classification
+            .as_ref()
+            .map_or("pending", |c| c.status.as_str())
+    }
+}
+
 /// Fields cross-referenced from `index.jsonl` by mangled name.
 #[derive(Clone, Serialize)]
 pub struct IndexEnrichment {
@@ -175,7 +184,7 @@ pub struct FuncFilter<'a> {
     pub unit_pattern: Option<&'a str>,
     pub min_percent: Option<f64>,
     pub max_percent: Option<f64>,
-    pub matched_only: bool,
+    pub presence: Presence,
     pub min_size: Option<u64>,
     pub status_filter: Option<&'a str>,
     pub limit: Option<usize>,
@@ -189,7 +198,7 @@ impl<'a> Default for FuncFilter<'a> {
             unit_pattern: None,
             min_percent: None,
             max_percent: None,
-            matched_only: false,
+            presence: Presence::Any,
             min_size: None,
             status_filter: None,
             limit: None,
@@ -197,6 +206,15 @@ impl<'a> Default for FuncFilter<'a> {
             order: SortOrder::default(),
         }
     }
+}
+
+/// Which side of the report a function must be on: `Matched` has a
+/// `fuzzy_match_percent`, `Orphan` has none.
+#[derive(Clone, Copy)]
+pub enum Presence {
+    Any,
+    Matched,
+    Orphan,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -267,15 +285,14 @@ pub struct IndexOnlyOrphans {
 // ---------------------------------------------------------------------------
 
 fn parse_json_string_u64(s: &str) -> anyhow::Result<u64> {
-    s.parse().with_context(|| format!("failed to parse '{}' as u64", s))
+    s.parse()
+        .with_context(|| format!("failed to parse '{}' as u64", s))
 }
 
 /// Load and flatten `report.json`.
 pub fn load_report(path: &Path) -> anyhow::Result<Vec<FuncEntry>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let report: ReportJson =
-        serde_json::from_reader(file).context("deserialising report.json")?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let report: ReportJson = serde_json::from_reader(file).context("deserialising report.json")?;
 
     let mut entries = Vec::new();
     for unit in &report.units {
@@ -297,10 +314,8 @@ pub fn load_report(path: &Path) -> anyhow::Result<Vec<FuncEntry>> {
 
 /// Load top-level measures (without parsing every function).
 pub fn load_top_measures(path: &Path) -> anyhow::Result<TopMeasures> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let report: ReportJson =
-        serde_json::from_reader(file).context("deserialising report.json")?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let report: ReportJson = serde_json::from_reader(file).context("deserialising report.json")?;
     Ok(report.measures)
 }
 
@@ -309,14 +324,16 @@ pub fn load_top_measures(path: &Path) -> anyhow::Result<TopMeasures> {
 // ---------------------------------------------------------------------------
 
 /// Filter, sort, and limit a flat function list.
-pub fn filter_functions<'a>(
-    functions: &'a [FuncEntry],
-    filter: &FuncFilter,
-) -> Vec<&'a FuncEntry> {
+pub fn filter_functions<'a>(functions: &'a [FuncEntry], filter: &FuncFilter) -> Vec<&'a FuncEntry> {
     let mut result: Vec<&FuncEntry> = functions
         .iter()
         .filter(|f| {
-            if filter.matched_only && f.fuzzy_match_percent.is_none() {
+            let on_side = match filter.presence {
+                Presence::Any => true,
+                Presence::Matched => f.fuzzy_match_percent.is_some(),
+                Presence::Orphan => f.fuzzy_match_percent.is_none(),
+            };
+            if !on_side {
                 return false;
             }
             if let Some(p) = filter.min_percent {
@@ -341,10 +358,9 @@ pub fn filter_functions<'a>(
                     return false;
                 }
             }
-            if let Some(st) = &filter.status_filter {
-                match &f.classification {
-                    Some(c) if c.status == *st => {}
-                    _ => return false,
+            if let Some(st) = filter.status_filter {
+                if f.status() != st {
+                    return false;
                 }
             }
             true
@@ -378,22 +394,16 @@ pub fn filter_functions<'a>(
 
 /// Functions in `report.json` with no `fuzzy_match_percent` (exists on only
 /// one side).
-pub fn find_orphans<'a>(
-    functions: &'a [FuncEntry],
-    filter: &FuncFilter,
-) -> Vec<&'a FuncEntry> {
+pub fn find_orphans<'a>(functions: &'a [FuncEntry], filter: &FuncFilter) -> Vec<&'a FuncEntry> {
     filter_functions(
         functions,
         &FuncFilter {
-            matched_only: false,
+            presence: Presence::Orphan,
             min_percent: None,
             max_percent: None,
             ..*filter
         },
     )
-    .into_iter()
-    .filter(|f| f.fuzzy_match_percent.is_none())
-    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -426,10 +436,13 @@ pub fn compute_summary(
 
     let mut buckets: HashMap<String, BucketStats> = HashMap::new();
     for &(_lo, _hi, label) in DEFAULT_BUCKETS {
-        buckets.insert(label.to_string(), BucketStats {
-            count: 0,
-            code_bytes: 0,
-        });
+        buckets.insert(
+            label.to_string(),
+            BucketStats {
+                count: 0,
+                code_bytes: 0,
+            },
+        );
     }
 
     for f in &scope {
@@ -492,8 +505,7 @@ pub fn attach_top_measures(summary: &mut Summary, measures: TopMeasures) {
 /// Only deserialises the fields we need (skips instructions/statements/locals).
 /// Also returns the total entry count for reporting.
 pub fn load_mangled_index(path: &Path) -> anyhow::Result<HashMap<String, IndexEntry>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = std::io::BufReader::new(file);
     let mut map = HashMap::new();
     for line in reader.lines() {
@@ -501,8 +513,7 @@ pub fn load_mangled_index(path: &Path) -> anyhow::Result<HashMap<String, IndexEn
         if line.trim().is_empty() {
             continue;
         }
-        let entry: IndexEntry =
-            serde_json::from_str(&line).context("deserialising index entry")?;
+        let entry: IndexEntry = serde_json::from_str(&line).context("deserialising index entry")?;
         map.insert(entry.mangled.clone(), entry);
     }
     Ok(map)
@@ -565,8 +576,7 @@ pub fn load_full_index(
     path: &Path,
     filter_set: &HashMap<String, bool>,
 ) -> anyhow::Result<HashMap<String, crate::rich_context::FunctionEntry>> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let reader = std::io::BufReader::new(file);
     let mut map = HashMap::new();
     for line in reader.lines() {

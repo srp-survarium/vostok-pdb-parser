@@ -270,18 +270,14 @@ fn pct_str(pct: Option<f64>) -> String {
     }
 }
 
-fn status_str(entry: &report_stats::FuncEntry) -> String {
-    match &entry.classification {
-        Some(c) => c.status.clone(),
-        None => "pending".to_string(),
-    }
-}
-
 fn print_list_table(functions: &[&report_stats::FuncEntry], total: usize) {
     let has_enriched = functions.iter().any(|f| f.enriched.is_some());
-    let has_struct = functions
-        .iter()
-        .any(|f| f.enriched.as_ref().and_then(|e| e.structure.as_ref()).is_some());
+    let has_struct = functions.iter().any(|f| {
+        f.enriched
+            .as_ref()
+            .and_then(|e| e.structure.as_ref())
+            .is_some()
+    });
 
     print!("{:<COL_WIDTH_DEMANGLED$}  ", "FUNCTION");
     print!("{:<COL_WIDTH_UNIT$}  ", "UNIT");
@@ -308,10 +304,7 @@ fn print_list_table(functions: &[&report_stats::FuncEntry], total: usize) {
         print!("{:>COL_WIDTH_PCT$}  ", pct_str(f.fuzzy_match_percent));
         if let Some(enr) = &f.enriched {
             print!("{:>COL_WIDTH_RVA$}  ", format!("0x{:x}", enr.rva));
-            print!(
-                "{:<COL_WIDTH_FILE$}  ",
-                ellipsis(&enr.file, COL_WIDTH_FILE)
-            );
+            print!("{:<COL_WIDTH_FILE$}  ", ellipsis(&enr.file, COL_WIDTH_FILE));
             if has_struct {
                 let s = enr.structure.as_ref();
                 let sm = match s {
@@ -319,8 +312,7 @@ fn print_list_table(functions: &[&report_stats::FuncEntry], total: usize) {
                     Some(s) => {
                         let base = format!(
                             "{}/{} +{}B -{}T",
-                            s.base_stmts, s.target_stmts,
-                            s.base_only, s.target_only,
+                            s.base_stmts, s.target_stmts, s.base_only, s.target_only,
                         );
                         if s.changed_size > 0 {
                             format!("{base} ~{}", s.changed_size)
@@ -361,24 +353,23 @@ fn print_orphan_table(
         for f in functions {
             print!(
                 "{:<COL_WIDTH_DEMANGLED$}  ",
-                ellipsis(f.demangled.as_deref().unwrap_or(&f.name), COL_WIDTH_DEMANGLED)
+                ellipsis(
+                    f.demangled.as_deref().unwrap_or(&f.name),
+                    COL_WIDTH_DEMANGLED
+                )
             );
             print!("{:<COL_WIDTH_UNIT$}  ", ellipsis(&f.unit, COL_WIDTH_UNIT));
             print!("{:>COL_WIDTH_SIZE$}  ", format!("0x{:x}", f.size));
             if has_classifications {
                 print!(
                     "  {:<COL_WIDTH_STATUS$}",
-                    ellipsis(&status_str(f), COL_WIDTH_STATUS)
+                    ellipsis(f.status(), COL_WIDTH_STATUS)
                 );
             }
             print!("  {:>COL_WIDTH_ADDR$}", format!("0x{:x}", f.address));
             println!();
         }
-        println!(
-            "-- {} total, {} shown --",
-            functions.len(),
-            functions.len()
-        );
+        println!("-- {} total, {} shown --", functions.len(), functions.len());
     }
 
     if let Some(base) = base_only {
@@ -460,7 +451,9 @@ fn print_summary_table(summary: &report_stats::Summary) {
 
     println!("\n=== Buckets ===");
     println!("  {:<8} {:>7} {:>10}", "RANGE", "COUNT", "BYTES");
-    for label in ["0", "1-49", "50-79", "80-89", "90-94", "95-98", "99-99", "100"] {
+    for label in [
+        "0", "1-49", "50-79", "80-89", "90-94", "95-98", "99-99", "100",
+    ] {
         if let Some(b) = summary.buckets.get(label) {
             println!("  {:<8} {:>7}  0x{:x}", label, b.count, b.code_bytes);
         }
@@ -585,7 +578,10 @@ fn main() -> anyhow::Result<()> {
             limit,
             min_size,
         } => {
-            let report = cli.report.as_deref().context("--report is required for `list`")?;
+            let report = cli
+                .report
+                .as_deref()
+                .context("--report is required for `list`")?;
             let mut functions = report_stats::load_report(report)?;
             let total = functions.len();
             let n_matched = functions
@@ -613,9 +609,7 @@ fn main() -> anyhow::Result<()> {
                         &cli.target_index.as_ref().unwrap(),
                         &matched_set,
                     )?;
-                    report_stats::check_structure_matches(
-                        &mut functions, &base_full, &target_full,
-                    );
+                    report_stats::check_structure_matches(&mut functions, &base_full, &target_full);
                 }
             }
 
@@ -623,7 +617,11 @@ fn main() -> anyhow::Result<()> {
                 unit_pattern: unit_pattern.as_deref(),
                 min_percent,
                 max_percent,
-                matched_only,
+                presence: if matched_only {
+                    report_stats::Presence::Matched
+                } else {
+                    report_stats::Presence::Any
+                },
                 min_size,
                 limit: Some(limit),
                 sort: sort.into(),
@@ -655,7 +653,10 @@ fn main() -> anyhow::Result<()> {
             classifications,
             status,
         } => {
-            let report = cli.report.as_deref().context("--report is required for `orphans`")?;
+            let report = cli
+                .report
+                .as_deref()
+                .context("--report is required for `orphans`")?;
             let mut functions = report_stats::load_report(report)?;
 
             // Load classifications if provided.
@@ -712,7 +713,10 @@ fn main() -> anyhow::Result<()> {
             unit_pattern,
             by_unit,
         } => {
-            let report = cli.report.as_deref().context("--report is required for `summary`")?;
+            let report = cli
+                .report
+                .as_deref()
+                .context("--report is required for `summary`")?;
             let functions = report_stats::load_report(report)?;
             let mut summary =
                 report_stats::compute_summary(&functions, unit_pattern.as_deref(), by_unit);
@@ -732,7 +736,10 @@ fn main() -> anyhow::Result<()> {
             limit,
             min_size,
         } => {
-            let report = cli.report.as_deref().context("--report is required for `simplest`")?;
+            let report = cli
+                .report
+                .as_deref()
+                .context("--report is required for `simplest`")?;
             let mut functions = report_stats::load_report(report)?;
             let total = functions.len();
 
@@ -755,16 +762,14 @@ fn main() -> anyhow::Result<()> {
                         &cli.target_index.as_ref().unwrap(),
                         &matched_set,
                     )?;
-                    report_stats::check_structure_matches(
-                        &mut functions, &base_full, &target_full,
-                    );
+                    report_stats::check_structure_matches(&mut functions, &base_full, &target_full);
                 }
             }
 
             let filter = report_stats::FuncFilter {
                 unit_pattern: unit_pattern.as_deref(),
                 max_percent: Some(max_percent),
-                matched_only: true,
+                presence: report_stats::Presence::Matched,
                 min_size,
                 limit: Some(limit),
                 sort: report_stats::SortField::Size,
@@ -821,9 +826,7 @@ fn main() -> anyhow::Result<()> {
                 entries.sort_by(|a, b| a.mangled.cmp(&b.mangled));
 
                 if cli.table {
-                    print_classify_table(
-                        &entries.iter().map(|e| (*e).clone()).collect::<Vec<_>>(),
-                    );
+                    print_classify_table(&entries.iter().map(|e| (*e).clone()).collect::<Vec<_>>());
                 } else {
                     let output = ClassifyShowOutput {
                         total: entries.len(),

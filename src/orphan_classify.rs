@@ -75,8 +75,8 @@ pub fn save(path: &Path, db: &HashMap<String, ClassEntry>) -> anyhow::Result<()>
     let mut entries: Vec<&ClassEntry> = db.values().collect();
     entries.sort_by(|a, b| a.mangled.cmp(&b.mangled));
 
-    let file = std::fs::File::create(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let file =
+        std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     for e in &entries {
         serde_json::to_writer(&mut writer, e)?;
