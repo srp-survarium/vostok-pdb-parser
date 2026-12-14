@@ -7,6 +7,15 @@ pub mod dump_pdb;
 pub mod gen_headers;
 pub mod gen_sources;
 
+pub mod disasm;
+pub mod rich_callees;
+pub mod rich_context;
+pub mod rich_diff;
+pub mod rich_objdiff;
+pub mod rich_query;
+pub mod rich_render;
+pub mod rich_structure_diff;
+
 pub mod formatter;
 pub mod helpers;
 pub mod pdb_parser;
