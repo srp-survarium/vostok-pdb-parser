@@ -1138,15 +1138,16 @@ fn function_order_moved(base: &FileModel, target: &FileModel) -> Vec<String> {
             let Some(&(target_left_module, target_left_symbol)) = target_symbols.get(*left) else {
                 continue;
             };
-            let Some(&(target_right_module, target_right_symbol)) = target_symbols.get(*right) else {
+            let Some(&(target_right_module, target_right_symbol)) = target_symbols.get(*right)
+            else {
                 continue;
             };
             if base_left_module != base_right_module || target_left_module != target_right_module {
                 continue;
             }
             let line_inverted = (base_left < base_right) != (target_left < target_right);
-            let symbol_inverted =
-                (base_left_symbol < base_right_symbol) != (target_left_symbol < target_right_symbol);
+            let symbol_inverted = (base_left_symbol < base_right_symbol)
+                != (target_left_symbol < target_right_symbol);
             if line_inverted && symbol_inverted {
                 moved.insert((*left).clone());
                 moved.insert((*right).clone());
@@ -2200,7 +2201,10 @@ mod tests {
 
     #[test]
     fn ordered_function_display_shows_each_sides_source_order() {
-        let keys = vec!["name|void second()".to_string(), "name|void first()".to_string()];
+        let keys = vec![
+            "name|void second()".to_string(),
+            "name|void first()".to_string(),
+        ];
         let source_lines = HashMap::from([
             ("name|void first()".to_string(), 10),
             ("name|void second()".to_string(), 20),

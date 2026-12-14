@@ -1430,10 +1430,8 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
             let mut contribution_occurrences: HashMap<String, usize> = HashMap::new();
             let mut contributions = dbi.section_contributions()?;
             while let Some(contribution) = contributions.next()? {
-                let module_key = contribution
-                    .module
-                    .checked_sub(1)
-                    .and_then(|index| module_keys.get(index))
+                let module_key = module_keys
+                    .get(contribution.module)
                     .cloned()
                     .unwrap_or_else(|| format!("<module-{}>", contribution.module));
                 let occurrence = contribution_occurrences
@@ -1554,12 +1552,26 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
         .layout
         .as_ref()
         .ok_or_else(|| vostok_pdb_parser::Error::new("missing MSF layout".into()))?;
-    let tpi = load_type_hash_inventory(pdb_path, layout, 2, "tpi", &type_by_index)?;
+    let mut names_by_offset = HashMap::new();
+    if let Some(names_stream) = side
+        .stream_roles
+        .iter()
+        .find(|binding| binding.key == "named|/names")
+        .map(|binding| binding.stream_index)
+    {
+        let names = load_global_string_table(pdb_path, layout, names_stream)?;
+        side.string_table_names = names.names;
+        side.string_table_metadata = names.metadata;
+        side.string_table_hash_buckets = names.hash_buckets;
+        names_by_offset = names.names_by_offset;
+    }
+    let tpi =
+        load_type_hash_inventory(pdb_path, layout, 2, "tpi", &type_by_index, &names_by_offset)?;
     side.tpi_metadata = tpi.metadata;
     side.tpi_hash_values = tpi.hash_values;
     side.tpi_index_offsets = tpi.index_offsets;
     side.tpi_hash_adjustments = tpi.hash_adjustments;
-    let ipi = load_type_hash_inventory(pdb_path, layout, 4, "ipi", &id_by_index)?;
+    let ipi = load_type_hash_inventory(pdb_path, layout, 4, "ipi", &id_by_index, &names_by_offset)?;
     side.ipi_metadata = ipi.metadata;
     side.ipi_hash_values = ipi.hash_values;
     side.ipi_index_offsets = ipi.index_offsets;
@@ -1572,23 +1584,6 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
     side.public_address_map = gsi.public_address_map;
     side.public_thunk_map = gsi.public_thunk_map;
     side.public_section_map = gsi.public_section_map;
-    let mut names_by_offset = HashMap::new();
-    if let Some(names_stream) = side
-        .stream_roles
-        .iter()
-        .find(|binding| binding.key == "named|/names")
-        .map(|binding| binding.stream_index)
-    {
-        let layout = side
-            .layout
-            .as_ref()
-            .ok_or_else(|| vostok_pdb_parser::Error::new("missing MSF layout".into()))?;
-        let names = load_global_string_table(pdb_path, layout, names_stream)?;
-        side.string_table_names = names.names;
-        side.string_table_metadata = names.metadata;
-        side.string_table_hash_buckets = names.hash_buckets;
-        names_by_offset = names.names_by_offset;
-    }
     side.legacy_fpo_records = load_legacy_fpo_records(pdb_path, layout, &raw_dbi.debug_streams)?;
     side.frame_data_records =
         load_frame_data_records(pdb_path, layout, &raw_dbi.debug_streams, &names_by_offset)?;
@@ -2371,6 +2366,7 @@ fn load_type_hash_inventory(
     stream_index: u32,
     domain: &str,
     records: &HashMap<u32, OrderItem>,
+    names_by_offset: &HashMap<usize, String>,
 ) -> vostok_pdb_parser::Result<TypeHashInventory> {
     let Some(main_bytes) = layout.read_stream(pdb_path, stream_index)? else {
         return Ok(TypeHashInventory::default());
@@ -2540,6 +2536,7 @@ fn load_type_hash_inventory(
             hash_adjustments,
             domain,
             records,
+            names_by_offset,
             &mut result.metadata,
             &mut result.hash_adjustments,
         )?;
@@ -2579,10 +2576,14 @@ fn raw_region<'a>(
     Ok(&bytes[start..end])
 }
 
+/// The adjuster table maps a type's name (a `/names` string id) to the record that
+/// heads its hash chain, as LLVM's `TpiStream` reads it; the id is resolved to the
+/// name, which is stable across PDBs where the id is not.
 fn append_hash_adjustments(
     bytes: &[u8],
     domain: &str,
     records: &HashMap<u32, OrderItem>,
+    names_by_offset: &HashMap<usize, String>,
     metadata: &mut Vec<OrderItem>,
     adjustments: &mut Vec<OrderItem>,
 ) -> vostok_pdb_parser::Result<()> {
@@ -2632,22 +2633,23 @@ fn append_hash_adjustments(
 
     let mut buckets = BTreeMap::new();
     for bucket in present {
-        let old_hash = raw_u32(bytes, cursor)?;
+        let name_offset = raw_u32(bytes, cursor)?;
         let index = raw_u32(bytes, cursor + 4)?;
         cursor += 8;
+        let name = names_by_offset
+            .get(&(name_offset as usize))
+            .cloned()
+            .unwrap_or_else(|| format!("<string-offset-0x{name_offset:x}>"));
         let identity = record_identity(records, index, domain);
         buckets.insert(
             bucket,
             OrderItem {
                 key: format!("bucket={bucket}"),
                 value: format!(
-                    "bucket={bucket} old-hash=0x{old_hash:08x} {domain}-index=0x{index:x} {}",
+                    "bucket={bucket} name={name:?} {domain}-index=0x{index:x} {}",
                     identity.comparison_value
                 ),
-                comparison_value: format!(
-                    "old-hash=0x{old_hash:08x}|{}",
-                    identity.comparison_value
-                ),
+                comparison_value: format!("name={name}|{}", identity.comparison_value),
             },
         );
     }
@@ -7476,7 +7478,15 @@ mod tests {
         ]);
         let mut metadata = Vec::new();
         let mut adjustments = Vec::new();
-        append_hash_adjustments(&bytes, "tpi", &records, &mut metadata, &mut adjustments).unwrap();
+        append_hash_adjustments(
+            &bytes,
+            "tpi",
+            &records,
+            &HashMap::new(),
+            &mut metadata,
+            &mut adjustments,
+        )
+        .unwrap();
 
         assert_eq!(metadata.len(), 3);
         assert_eq!(adjustments.len(), 3);
