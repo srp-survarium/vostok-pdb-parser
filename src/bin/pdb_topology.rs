@@ -774,15 +774,13 @@ fn load_focused_module_order(
     let layout = MsfLayout::parse(pdb_path)?;
     let mut dbi = load_raw_dbi_inventory(pdb_path, &layout)?;
     let needle = filter.to_lowercase();
+    // A source-file scope carries its module's full value, so both lists are
+    // filtered by the same path match; the leaf `obj|lib` key alone would keep a
+    // same-named object of another directory.
     dbi.modules
         .retain(|module| module_order_item_matches_filter(&module.value, &needle));
-    let selected_keys: BTreeSet<&str> = dbi
-        .modules
-        .iter()
-        .map(|module| module.key.as_str())
-        .collect();
     dbi.source_files
-        .retain(|scope| selected_keys.contains(scope.key.as_str()));
+        .retain(|scope| module_order_item_matches_filter(&scope.value, &needle));
     let global_names = load_global_names_by_offset(pdb_path, &layout)?;
     let debug = load_module_debug_scopes(
         pdb_path,
@@ -1621,10 +1619,8 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
             let mut contribution_occurrences: HashMap<String, usize> = HashMap::new();
             let mut contributions = dbi.section_contributions()?;
             while let Some(contribution) = contributions.next()? {
-                let module_key = contribution
-                    .module
-                    .checked_sub(1)
-                    .and_then(|index| module_keys.get(index))
+                let module_key = module_keys
+                    .get(contribution.module)
                     .cloned()
                     .unwrap_or_else(|| format!("<module-{}>", contribution.module));
                 let occurrence = contribution_occurrences
@@ -1745,12 +1741,26 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
         .layout
         .as_ref()
         .ok_or_else(|| vostok_pdb_parser::Error::new("missing MSF layout".into()))?;
-    let tpi = load_type_hash_inventory(pdb_path, layout, 2, "tpi", &type_by_index)?;
+    let mut names_by_offset = HashMap::new();
+    if let Some(names_stream) = side
+        .stream_roles
+        .iter()
+        .find(|binding| binding.key == "named|/names")
+        .map(|binding| binding.stream_index)
+    {
+        let names = load_global_string_table(pdb_path, layout, names_stream)?;
+        side.string_table_names = names.names;
+        side.string_table_metadata = names.metadata;
+        side.string_table_hash_buckets = names.hash_buckets;
+        names_by_offset = names.names_by_offset;
+    }
+    let tpi =
+        load_type_hash_inventory(pdb_path, layout, 2, "tpi", &type_by_index, &names_by_offset)?;
     side.tpi_metadata = tpi.metadata;
     side.tpi_hash_values = tpi.hash_values;
     side.tpi_index_offsets = tpi.index_offsets;
     side.tpi_hash_adjustments = tpi.hash_adjustments;
-    let ipi = load_type_hash_inventory(pdb_path, layout, 4, "ipi", &id_by_index)?;
+    let ipi = load_type_hash_inventory(pdb_path, layout, 4, "ipi", &id_by_index, &names_by_offset)?;
     side.ipi_metadata = ipi.metadata;
     side.ipi_hash_values = ipi.hash_values;
     side.ipi_index_offsets = ipi.index_offsets;
@@ -1763,27 +1773,24 @@ fn load_order_side(pdb_path: &PathBuf) -> vostok_pdb_parser::Result<OrderSide> {
     side.public_address_map = gsi.public_address_map;
     side.public_thunk_map = gsi.public_thunk_map;
     side.public_section_map = gsi.public_section_map;
-    let mut names_by_offset = HashMap::new();
-    if let Some(names_stream) = side
-        .stream_roles
-        .iter()
-        .find(|binding| binding.key == "named|/names")
-        .map(|binding| binding.stream_index)
-    {
-        let layout = side
-            .layout
-            .as_ref()
-            .ok_or_else(|| vostok_pdb_parser::Error::new("missing MSF layout".into()))?;
-        let names = load_global_string_table(pdb_path, layout, names_stream)?;
-        side.string_table_names = names.names;
-        side.string_table_metadata = names.metadata;
-        side.string_table_hash_buckets = names.hash_buckets;
-        names_by_offset = names.names_by_offset;
+    // A procedure identity pairs rows only if it names one address and the address
+    // has one name: same-signature file-local functions sit at several addresses.
+    let mut addresses_by_name: HashMap<String, usize> = HashMap::new();
+    for identities in procedure_identities.values() {
+        for identity in identities {
+            *addresses_by_name.entry(identity.clone()).or_default() += 1;
+        }
     }
     let procedure_by_rva = procedure_identities
         .into_iter()
         .filter_map(|(rva, identities)| {
-            (identities.len() == 1).then(|| (rva, identities.into_iter().next().unwrap()))
+            let mut identities = identities.into_iter();
+            match (identities.next(), identities.next()) {
+                (Some(identity), None) if addresses_by_name[&identity] == 1 => {
+                    Some((rva, identity))
+                }
+                _ => None,
+            }
         })
         .collect();
     side.named_type_module_references =
@@ -2603,6 +2610,7 @@ fn load_type_hash_inventory(
     stream_index: u32,
     domain: &str,
     records: &HashMap<u32, OrderItem>,
+    names_by_offset: &HashMap<usize, String>,
 ) -> vostok_pdb_parser::Result<TypeHashInventory> {
     let Some(main_bytes) = layout.read_stream(pdb_path, stream_index)? else {
         return Ok(TypeHashInventory::default());
@@ -2772,6 +2780,7 @@ fn load_type_hash_inventory(
             hash_adjustments,
             domain,
             records,
+            names_by_offset,
             &mut result.metadata,
             &mut result.hash_adjustments,
         )?;
@@ -2811,10 +2820,14 @@ fn raw_region<'a>(
     Ok(&bytes[start..end])
 }
 
+/// The adjuster table maps a type's name (a `/names` string id) to the record that
+/// heads its hash chain, as LLVM's `TpiStream` reads it; the id is resolved to the
+/// name, which is stable across PDBs where the id is not.
 fn append_hash_adjustments(
     bytes: &[u8],
     domain: &str,
     records: &HashMap<u32, OrderItem>,
+    names_by_offset: &HashMap<usize, String>,
     metadata: &mut Vec<OrderItem>,
     adjustments: &mut Vec<OrderItem>,
 ) -> vostok_pdb_parser::Result<()> {
@@ -2864,22 +2877,23 @@ fn append_hash_adjustments(
 
     let mut buckets = BTreeMap::new();
     for bucket in present {
-        let old_hash = raw_u32(bytes, cursor)?;
+        let name_offset = raw_u32(bytes, cursor)?;
         let index = raw_u32(bytes, cursor + 4)?;
         cursor += 8;
+        let name = names_by_offset
+            .get(&(name_offset as usize))
+            .cloned()
+            .unwrap_or_else(|| format!("<string-offset-0x{name_offset:x}>"));
         let identity = record_identity(records, index, domain);
         buckets.insert(
             bucket,
             OrderItem {
                 key: format!("bucket={bucket}"),
                 value: format!(
-                    "bucket={bucket} old-hash=0x{old_hash:08x} {domain}-index=0x{index:x} {}",
+                    "bucket={bucket} name={name:?} {domain}-index=0x{index:x} {}",
                     identity.comparison_value
                 ),
-                comparison_value: format!(
-                    "old-hash=0x{old_hash:08x}|{}",
-                    identity.comparison_value
-                ),
+                comparison_value: format!("name={name}|{}", identity.comparison_value),
             },
         );
     }
@@ -5723,15 +5737,33 @@ fn comparable_type_name(fmt: &PdbParser<'_, '_>, index: pdb::TypeIndex) -> Strin
 }
 
 fn normalize_cross_pdb_type(value: String) -> String {
-    let value = clean_type_indexes(&value);
-    let value = value
-        .replace("class ", "")
-        .replace("struct ", "")
-        .replace("enum ", "");
+    let value = strip_elaborated_keywords(&clean_type_indexes(&value));
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     // The two PDB formatters sometimes disagree only on a space before a comma
     // in a nested template argument (`T const ,U` versus `T const,U`).
     value.replace(" ,", ",")
+}
+
+/// Drops the `class`/`struct`/`enum` keyword one PDB writes before a type name and
+/// the other omits, only where it starts a word: `ignorance_types_enum const` keeps
+/// its name.
+fn strip_elaborated_keywords(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(c) = rest.chars().next() {
+        if !out.ends_with(|p: char| p.is_alphanumeric() || p == '_') {
+            if let Some(after) = ["class ", "struct ", "enum "]
+                .iter()
+                .find_map(|keyword| rest.strip_prefix(keyword))
+            {
+                rest = after;
+                continue;
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 fn clean_type_indexes(value: &str) -> String {
@@ -7430,6 +7462,10 @@ mod tests {
             normalize_cross_pdb_type("bitfield TypeIndex(0x1234)".to_owned()),
             "bitfield TypeIndex(..)"
         );
+        assert_eq!(
+            normalize_cross_pdb_type("vostok::ai::ignorance_types_enum const*".to_owned()),
+            "vostok::ai::ignorance_types_enum const*"
+        );
     }
 
     #[test]
@@ -7860,7 +7896,15 @@ mod tests {
         ]);
         let mut metadata = Vec::new();
         let mut adjustments = Vec::new();
-        append_hash_adjustments(&bytes, "tpi", &records, &mut metadata, &mut adjustments).unwrap();
+        append_hash_adjustments(
+            &bytes,
+            "tpi",
+            &records,
+            &HashMap::new(),
+            &mut metadata,
+            &mut adjustments,
+        )
+        .unwrap();
 
         assert_eq!(metadata.len(), 3);
         assert_eq!(adjustments.len(), 3);

@@ -70,7 +70,14 @@ pub fn render_listing_statement(f: &FunctionEntry, n: usize) -> String {
     let stmt = &f.statements[n];
     let (lo, hi) = (stmt.off, stmt.off + stmt.size);
     let va = f.image_base.wrapping_add(f.rva).wrapping_add(lo);
-    let _ = writeln!(out, "; va=0x{:x} stmt #{} line {}", va, n, stmt.line);
+    let _ = writeln!(
+        out,
+        "; va=0x{:x} rva=0x{:x} stmt #{} line {}",
+        va,
+        f.rva.wrapping_add(lo),
+        n,
+        stmt.line
+    );
     let _ = writeln!(out, "{}", f.name);
     // The statement heads its instructions on its own line `[0xNN]:`, like the
     // full listing; the source text follows on base.
@@ -114,7 +121,11 @@ pub fn render_structure(f: &FunctionEntry) -> String {
     // every form to an empty body: header line only, zero statement rows.
     let func_va = f.image_base.wrapping_add(f.rva);
     if f.is_body_less() {
-        let _ = writeln!(out, "; va=0x{:x} rva=0x{:x}, 0 statements, 0x{:x} bytes", func_va, f.rva, f.size);
+        let _ = writeln!(
+            out,
+            "; va=0x{:x} rva=0x{:x}, 0 statements, 0x{:x} bytes",
+            func_va, f.rva, f.size
+        );
         let _ = writeln!(out, "{}", f.name);
         let _ = writeln!(out, "{{");
         render_locals_into(&mut out, f);

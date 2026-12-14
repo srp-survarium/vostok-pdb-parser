@@ -3,6 +3,7 @@
 #![feature(trim_prefix_suffix)]
 #![expect(clippy::len_without_is_empty)]
 
+pub mod declarations;
 pub mod divergence;
 pub mod dump_pdb;
 pub mod gen_headers;
@@ -20,7 +21,9 @@ pub mod rich_structure_diff;
 pub mod formatter;
 pub mod helpers;
 pub mod msf_layout;
+pub mod orphan_classify;
 pub mod pdb_parser;
+pub mod report_stats;
 pub mod type_builder;
 
 pub mod error;
